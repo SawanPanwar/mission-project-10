@@ -1,0 +1,73 @@
+file name combined_app.py
+
+from flask import Flask, request, jsonify
+from neo4j import GraphDatabase
+import chromadb
+import requests
+import os
+
+app = Flask(__name__)
+
+# ---------- Neo4j ----------
+driver = GraphDatabase.driver(
+    "neo4j://127.0.0.1:7687",
+    auth=("neo4j", "Pass@#2026")
+)
+
+# ---------- ChromaDB ----------
+chroma_client = chromadb.HttpClient(host="localhost", port=8000)
+collection = chroma_client.get_collection(name="company_policies")
+
+EMBED_URL = "http://localhost:5000/embed"
+
+@app.route('/ask', methods=['POST'])
+def ask():
+    question = request.get_json().get('question')
+    if not question:
+        return jsonify({"error": "question is required"}), 400
+
+    # 1. Question -> embedding (LightEmbed)
+    query_embedding = requests.post(
+        EMBED_URL, json={"texts": [question]}
+    ).json()["embeddings"][0]
+
+    # 2. Semantic search (ChromaDB)
+    results = collection.query(
+        query_embeddings=[query_embedding],
+        n_results=3,
+        include=["documents", "metadatas", "distances"]
+    )
+    matches = [
+        {"content": doc, "policy_id": meta["policy_id"], "distance": dist}
+        for doc, meta, dist in zip(results["documents"][0], results["metadatas"][0], results["distances"][0])
+    ]
+
+    # 3. Top chunk's policy_id -> Neo4j
+    top_policy_id = matches[0]["policy_id"]
+    with driver.session() as session:
+        record = session.run("""
+            MATCH (c:Company)-[:HAS_DEPARTMENT]->(d:Department)
+                  -[:MANAGES_POLICY]->(p:Policy {policy_id: $pid})
+            RETURN c.name AS company, d.name AS department,
+                   p.name AS policy, p{.*} AS policy_details
+        """, pid=top_policy_id).single()
+
+    return jsonify({
+        "question": question,
+        "company": record["company"],
+        "department": record["department"],
+        "policy": record["policy"],
+        "policy_details": record["policy_details"],
+        "relevant_information": matches
+    })
+
+if __name__ == '__main__':
+    app.run(host='127.0.0.1', port=5001)
+
+
+POST http://localhost:5001/ask
+
+Header Content-Type: application/json.
+
+Request body:
+{ "question": "Who approves my leave?" }
